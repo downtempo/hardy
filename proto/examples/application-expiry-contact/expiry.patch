@@ -1,0 +1,612 @@
+diff --git a/bpa/fuzz/src/service.rs b/bpa/fuzz/src/service.rs
+index ce60631b..967d0493 100644
+--- a/bpa/fuzz/src/service.rs
++++ b/bpa/fuzz/src/service.rs
+@@ -17,6 +17,7 @@ pub struct SendOptions {
+ impl From<SendOptions> for hardy_bpa::services::SendOptions {
+     fn from(val: SendOptions) -> Self {
+         hardy_bpa::services::SendOptions {
++            expiry: None,
+             do_not_fragment: val.do_not_fragment,
+             request_ack: val.request_ack,
+             report_status_time: val.report_status_time,
+diff --git a/bpa/src/dispatcher/originate.rs b/bpa/src/dispatcher/originate.rs
+index a9d148be..8f54fb92 100644
+--- a/bpa/src/dispatcher/originate.rs
++++ b/bpa/src/dispatcher/originate.rs
+@@ -27,6 +27,7 @@ use hardy_bpv7::{
+     eid::Eid,
+     status_report::ReasonCode,
+ };
++use time::OffsetDateTime;
+ use tracing::debug;
+ 
+ #[cfg(feature = "instrument")]
+@@ -59,6 +60,21 @@ fn count_originated_dropped(reason: &ReasonCode) {
+         .increment(1);
+ }
+ 
++fn capped_lifetime(
++    timestamp: &CreationTimestamp,
++    lifetime: Duration,
++    expiry: OffsetDateTime,
++) -> Option<Duration> {
++    // DTN time zero signals an absent clock on the wire.
++    if timestamp.creation_time()?.millisecs() == 0 {
++        return None;
++    }
++    // Bundle::expiry includes the sub-millisecond sequence offset.
++    let remaining = (expiry - timestamp.as_datetime()?).whole_milliseconds();
++    let millis = lifetime.as_millis().min(u128::try_from(remaining).ok()?);
++    (millis > 0).then_some(Duration::from_millis(u64::try_from(millis).ok()?))
++}
++
+ impl Dispatcher {
+     /// Originate a bundle around a resident application payload (the ADU
+     /// door).
+@@ -125,9 +141,17 @@ impl Dispatcher {
+             });
+         }
+ 
++        let timestamp = CreationTimestamp::now();
++        let lifetime = match flags.as_ref().and_then(|o| o.expiry) {
++            Some(expiry) => capped_lifetime(&timestamp, lifetime, expiry).ok_or_else(|| {
++                count_originated_dropped(&ReasonCode::LifetimeExpired);
++                Error::Dropped(Some(ReasonCode::LifetimeExpired))
++            })?,
++            None => lifetime,
++        };
+         let built = self
+             .originate_builder(source, destination, lifetime, &flags)
+-            .build_stream(total_len, CreationTimestamp::now())
++            .build_stream(total_len, timestamp)
+             .map_err(|e| Error::Internal(e.into()))?;
+         self.admit_built(built, stream, total_len).await
+     }
+@@ -702,10 +726,29 @@ impl Receiver<Segment> for BuiltReceiver<'_> {
+ mod tests {
+     // Aliased: `Receiver` is the BPA's stream trait, from the module above.
+     use hardy_async::channel::{Receiver as ChannelReceiver, bounded};
++    use hardy_bpv7::dtn_time::DtnTime;
+ 
+     use super::*;
+     use crate::BytesMut;
+ 
++    #[test]
++    fn capped_lifetime_uses_the_clocked_bundle_timestamp() {
++        let expiry = OffsetDateTime::from_unix_timestamp_nanos(946_684_800_005_000_000).unwrap();
++        let cap = |millis, seq, ttl| {
++            let timestamp = CreationTimestamp::from_parts(Some(DtnTime::new(millis)), seq);
++            capped_lifetime(&timestamp, Duration::from_millis(ttl), expiry)
++        };
++        assert_eq!(cap(1, 0, 10), Some(Duration::from_millis(4)));
++        assert_eq!(cap(1, 1, 10), Some(Duration::from_millis(3)));
++        assert_eq!(cap(1, u64::MAX, 2), Some(Duration::from_millis(2)));
++        assert_eq!(cap(4, 0, 10), Some(Duration::from_millis(1)));
++        assert_eq!(cap(4, 1, 10), None);
++        assert_eq!(cap(5, 0, 10), None);
++        assert_eq!(cap(6, 0, 10), None);
++        assert_eq!(cap(1, 0, 0), None);
++        assert_eq!(cap(0, 1, 10), None);
++    }
++
+     const PAYLOAD: usize = 5000;
+     const CHUNK: usize = 700;
+ 
+diff --git a/bpa/src/services/mod.rs b/bpa/src/services/mod.rs
+index ceca5c7e..3c31727f 100644
+--- a/bpa/src/services/mod.rs
++++ b/bpa/src/services/mod.rs
+@@ -8,6 +8,7 @@ use core::{
+ use hardy_async::async_trait;
+ use hardy_bpv7::{bundle::Id, eid::Eid, status_report::ReasonCode};
+ use thiserror::Error;
++use time::OffsetDateTime;
+ 
+ use crate::Bytes;
+ 
+@@ -241,9 +242,11 @@ pub trait Application: Send + Sync {
+ 
+ /// Options controlling bundle construction when sending via [`ApplicationSink::send`].
+ ///
+-/// All fields default to `false`.
++/// Flags default to false and the lifetime has no absolute cap by default.
+ #[derive(Debug, Clone, PartialEq, Eq, Default)]
+ pub struct SendOptions {
++    /// Latest permitted expiry, requiring a clock and at least one whole millisecond at creation.
++    pub expiry: Option<OffsetDateTime>,
+     /// Set the "do not fragment" bundle processing flag (RFC 9171 Section 4.2.3).
+     pub do_not_fragment: bool,
+     /// Request an application-level acknowledgement from the destination.
+diff --git a/bpa/tests/pipeline.rs b/bpa/tests/pipeline.rs
+index 82609bc9..f1486179 100644
+--- a/bpa/tests/pipeline.rs
++++ b/bpa/tests/pipeline.rs
+@@ -7,6 +7,18 @@ use core::{
+     num::{NonZeroU8, NonZeroU32, NonZeroU64},
+     time::Duration,
+ };
++use std::{
++    borrow::Cow,
++    collections::VecDeque,
++    env,
++    slice::from_ref,
++    sync::{
++        Arc, Mutex,
++        atomic::{AtomicBool, AtomicUsize, Ordering},
++    },
++    thread::available_parallelism,
++};
++
+ use hardy_bpa::{
+     Bytes, async_trait,
+     bpa::{Bpa, BpaRegistration},
+@@ -17,7 +29,7 @@ use hardy_bpa::{
+     },
+     node_ids::NodeIds,
+     routing::{RouteAction, RoutingAgent, RoutingSink, StaticRoutingAgent},
+-    services,
++    services::{self, SendOptions},
+     storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},
+     stream::{Receiver, Segment, buffer_stream},
+ };
+@@ -49,17 +61,7 @@ use hardy_cbor::{
+ };
+ #[cfg(feature = "rfc9173")]
+ use rand::{TryRng, rngs::SysRng};
+-use std::{
+-    borrow::Cow,
+-    collections::VecDeque,
+-    env,
+-    slice::from_ref,
+-    sync::{
+-        Arc, Mutex,
+-        atomic::{AtomicBool, AtomicUsize, Ordering},
+-    },
+-    thread::available_parallelism,
+-};
++use time::OffsetDateTime;
+ 
+ struct PipelineCla {
+     sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
+@@ -6007,6 +6009,12 @@ async fn app_send_streamed_matches_whole_buffer_send() {
+     let dest: Eid = "ipn:0.2.1".parse().unwrap();
+     let payload = vec![0xB7_u8; 9000];
+ 
++    let expiry = OffsetDateTime::now_utc() + Duration::from_secs(300);
++    let options = SendOptions {
++        expiry: Some(expiry),
++        ..Default::default()
++    };
++
+     // Streamed: several Next segments and a Final.
+     let (tx, mut rx) = hardy_async::channel::bounded(8);
+     for chunk in payload.chunks(2000) {
+@@ -6025,7 +6033,7 @@ async fn app_send_streamed_matches_whole_buffer_send() {
+             payload.len() as u64,
+             &mut rx,
+             Duration::from_secs(3600),
+-            None,
++            Some(options.clone()),
+         )
+         .await
+         .expect("streamed send failed");
+@@ -6039,7 +6047,7 @@ async fn app_send_streamed_matches_whole_buffer_send() {
+             dest.clone(),
+             Bytes::from(payload.clone()),
+             Duration::from_secs(3600),
+-            None,
++            Some(options),
+         )
+         .await
+         .expect("whole-buffer send failed");
+@@ -6061,6 +6069,32 @@ async fn app_send_streamed_matches_whole_buffer_send() {
+ 
+     assert_eq!(streamed.bundle.primary.id, streamed_id);
+     assert_eq!(buffered.bundle.primary.id, buffered_id);
++    for forwarded in [streamed, buffered] {
++        let primary = &forwarded.bundle.primary;
++        let created = primary.id.timestamp.as_datetime().unwrap();
++        assert_eq!(
++            primary.lifetime,
++            Duration::from_millis((expiry - created).whole_milliseconds().try_into().unwrap())
++        );
++    }
++    let elapsed = app
++        .sink
++        .get()
++        .unwrap()
++        .send(
++            dest.clone(),
++            Bytes::from_static(b"jezero-204"),
++            Duration::from_secs(3600),
++            Some(SendOptions {
++                expiry: Some(OffsetDateTime::UNIX_EPOCH),
++                ..Default::default()
++            }),
++        )
++        .await;
++    assert!(matches!(
++        elapsed,
++        Err(services::Error::Dropped(Some(ReasonCode::LifetimeExpired)))
++    ));
+     assert_eq!(streamed.bundle.primary.destination, dest);
+     assert_eq!(streamed.bundle.primary.flags, buffered.bundle.primary.flags);
+     assert_eq!(
+diff --git a/proto/proto/application.proto b/proto/proto/application.proto
+index eb0645da..8199231c 100644
+--- a/proto/proto/application.proto
++++ b/proto/proto/application.proto
+@@ -78,7 +78,8 @@ service ApplicationService {
+   // announced or above what the BPA accepts, or if the session has as
+   // many transfers open as the server allows and none ends within
+   // the idle bound, ALREADY_EXISTS if the bundle is a duplicate,
+-  // FAILED_PRECONDITION if a filter refused it, CANCELLED if the
++  // FAILED_PRECONDITION if a filter refused it or a lifetime bound
++  // cannot be met, CANCELLED if the
+   // client cancelled the transfer, and ABORTED if the request stream
+   // ends before last_chunk.
+   rpc Send(stream SendRequest) returns (SendResponse);
+@@ -236,7 +237,7 @@ message SendMetadata {
+   bytes                    session_token = 1;
+   // The destination endpoint id of the bundle.
+   string                   destination   = 2;
+-  // The lifetime of the bundle. Required; a missing, negative, or
++  // Set exactly one of lifetime and bounded_lifetime. A negative or
+   // out-of-range value fails with INVALID_ARGUMENT.
+   google.protobuf.Duration lifetime      = 3;
+   // Optional transmission flags.
+@@ -247,6 +248,17 @@ message SendMetadata {
+   // with INVALID_ARGUMENT. If unset, last_chunk alone delimits. The
+   // server never allocates against the declaration.
+   optional uint64          adu_size      = 5;
++  // Omit field 3 so servers that require it reject a bounded send.
++  BoundedLifetime          bounded_lifetime = 6;
++}
++
++// Both fields are required. At bundle creation the BPA caps the lifetime
++// at the whole milliseconds remaining until expiry. Without a creation
++// time or one whole millisecond of effective lifetime, Send fails with
++// FAILED_PRECONDITION.
++message BoundedLifetime {
++  google.protobuf.Duration lifetime = 1;
++  google.protobuf.Timestamp expiry = 2;
+ }
+ 
+ // Transmission flags for a single Send (RFC 9171). All default to
+diff --git a/proto/src/client/services/endpoint/application.rs b/proto/src/client/services/endpoint/application.rs
+index e14b6df5..a63f651d 100644
+--- a/proto/src/client/services/endpoint/application.rs
++++ b/proto/src/client/services/endpoint/application.rs
+@@ -30,8 +30,8 @@ use super::{registration_error, session_error, transfer_error};
+ use crate::{
+     MAX_MESSAGE_SIZE,
+     application::{
+-        BundleStatusReport, Delivery, ReceiveMetadata, ReceiveRequest, Register, SendMetadata,
+-        SendRequest, SubscribeRequest, SubscribeResponse,
++        BoundedLifetime, BundleStatusReport, Delivery, ReceiveMetadata, ReceiveRequest, Register,
++        SendMetadata, SendRequest, SubscribeRequest, SubscribeResponse,
+         application_service_client::ApplicationServiceClient, receive_request, register,
+         send_request, subscribe_request, subscribe_response,
+     },
+@@ -41,7 +41,7 @@ use crate::{
+         read_to_end,
+     },
+     grammar::{Ack, Cancel, Unregister},
+-    timestamp::from_timestamp,
++    timestamp::{from_timestamp, to_timestamp},
+     token::Token,
+ };
+ 
+@@ -96,15 +96,27 @@ impl GrpcApplicationSink {
+         lifetime: Duration,
+         options: Option<SendOptions>,
+     ) -> Result<BundleId> {
++        let duration = ProstDuration {
++            seconds: i64::try_from(lifetime.as_secs())
++                .map_err(|_| Error::Internal("bundle lifetime out of range".into()))?,
++            nanos: lifetime.subsec_nanos() as i32,
++        };
++        let (lifetime, bounded_lifetime) = match options.as_ref().and_then(|o| o.expiry) {
++            Some(expiry) => (
++                None,
++                Some(BoundedLifetime {
++                    lifetime: Some(duration),
++                    expiry: Some(to_timestamp(expiry)),
++                }),
++            ),
++            None => (Some(duration), None),
++        };
+         let metadata = SendRequest {
+             request: Some(send_request::Request::Metadata(SendMetadata {
+                 session_token: self.token.clone().into(),
+                 destination: destination.to_string(),
+-                lifetime: Some(ProstDuration {
+-                    seconds: i64::try_from(lifetime.as_secs())
+-                        .map_err(|_| Error::Internal("bundle lifetime out of range".into()))?,
+-                    nanos: lifetime.subsec_nanos() as i32,
+-                }),
++                lifetime,
++                bounded_lifetime,
+                 options: options.map(Into::into),
+                 adu_size: Some(total_len),
+             })),
+diff --git a/proto/src/lib.rs b/proto/src/lib.rs
+index 9ac19584..2bfd614b 100644
+--- a/proto/src/lib.rs
++++ b/proto/src/lib.rs
+@@ -291,6 +291,7 @@ pub mod application {
+             fn from(options: SendOptions) -> Self {
+                 Self {
+                     do_not_fragment: options.do_not_fragment,
++                    expiry: None,
+                     request_ack: options.app_ack_requested,
+                     report_status_time: options.report_status_time,
+                     notify_reception: options.report_reception,
+diff --git a/proto/src/server/services/endpoint/application.rs b/proto/src/server/services/endpoint/application.rs
+index f59e7026..f23df8dd 100644
+--- a/proto/src/server/services/endpoint/application.rs
++++ b/proto/src/server/services/endpoint/application.rs
+@@ -57,7 +57,7 @@ use crate::{
+         status::{internal, service_status},
+     },
+     timeouts::{SLOW_CONSUMER, Timeouts},
+-    timestamp::to_timestamp,
++    timestamp::{from_timestamp, to_timestamp},
+     token::Token,
+ };
+ 
+@@ -480,6 +480,7 @@ impl ApplicationService for ApplicationServiceImpl {
+             session_token,
+             destination,
+             lifetime,
++            bounded_lifetime,
+             options,
+             adu_size,
+         })) = expect_first(
+@@ -501,6 +502,37 @@ impl ApplicationService for ApplicationServiceImpl {
+         let destination = destination
+             .parse::<Eid>()
+             .map_err(|_| Status::invalid_argument("SendMetadata.destination is not a valid EID"))?;
++        let mut options = options.map(SendOptions::from);
++        let lifetime = match (lifetime, bounded_lifetime) {
++            (Some(_), Some(_)) => {
++                return Err(Status::invalid_argument(
++                    "SendMetadata requires exactly one lifetime",
++                ));
++            }
++            (None, Some(bound)) => {
++                let expiry = bound
++                    .expiry
++                    .filter(|t| {
++                        (-62_135_596_800..=253_402_300_799).contains(&t.seconds)
++                            && (0..1_000_000_000).contains(&t.nanos)
++                    })
++                    .and_then(from_timestamp)
++                    .ok_or_else(|| Status::invalid_argument("invalid bounded_lifetime.expiry"))?;
++                options.get_or_insert_default().expiry = Some(expiry);
++                Some(
++                    bound
++                        .lifetime
++                        .filter(|d| {
++                            (0..=315_576_000_000).contains(&d.seconds)
++                                && (0..1_000_000_000).contains(&d.nanos)
++                        })
++                        .ok_or_else(|| {
++                            Status::invalid_argument("invalid bounded_lifetime.lifetime")
++                        })?,
++                )
++            }
++            (lifetime, None) => lifetime,
++        };
+         let lifetime = lifetime
+             .ok_or_else(|| Status::invalid_argument("SendMetadata.lifetime is required"))
+             .and_then(|lifetime| {
+@@ -508,8 +540,6 @@ impl ApplicationService for ApplicationServiceImpl {
+                     .map_err(|_| Status::invalid_argument("SendMetadata.lifetime is out of range"))
+             })?;
+ 
+-        let options = options.map(SendOptions::from);
+-
+         let _transfer_permit =
+             transfer_permit(&application.transfers, &application.timeouts).await?;
+         let mut receiver = BoundedChunkReceiver::new(
+@@ -547,6 +577,9 @@ impl ApplicationService for ApplicationServiceImpl {
+                 // a registration being closed cancels its streams before it
+                 // notifies this session.
+                 Error::StreamCancelled => Status::unavailable("registration closed"),
++                Error::Dropped(Some(ReasonCode::LifetimeExpired)) => {
++                    Status::failed_precondition("bundle lifetime expired")
++                }
+                 error => service_status(error),
+             })),
+         }
+diff --git a/proto/src/timestamp.rs b/proto/src/timestamp.rs
+index 37fe0d53..32374f70 100644
+--- a/proto/src/timestamp.rs
++++ b/proto/src/timestamp.rs
+@@ -2,12 +2,9 @@
+ //! [`OffsetDateTime`](time::OffsetDateTime).
+ 
+ use prost_types::Timestamp;
+-#[cfg(feature = "client")]
+-use time::Duration;
+-use time::OffsetDateTime;
++use time::{Duration, OffsetDateTime};
+ 
+ /// Converts a point in time to its wire form.
+-#[cfg(feature = "server")]
+ pub fn to_timestamp(t: OffsetDateTime) -> Timestamp {
+     Timestamp {
+         seconds: t.unix_timestamp(),
+@@ -19,7 +16,6 @@ pub fn to_timestamp(t: OffsetDateTime) -> Timestamp {
+ ///
+ /// Returns `None` if the timestamp lies outside the range [`OffsetDateTime`]
+ /// represents.
+-#[cfg(feature = "client")]
+ pub fn from_timestamp(t: Timestamp) -> Option<OffsetDateTime> {
+     OffsetDateTime::from_unix_timestamp(t.seconds)
+         .ok()?
+diff --git a/proto/tests/application.rs b/proto/tests/application.rs
+index 461eae31..adbe0def 100644
+--- a/proto/tests/application.rs
++++ b/proto/tests/application.rs
+@@ -37,9 +37,9 @@ use hardy_proto::client::BpaClient;
+ use hardy_proto::{
+     MAX_TRANSFER_SIZE,
+     application::{
+-        Delivery, ReceiveMetadata, ReceiveRequest, ReceiveResponse, Register, Registration,
+-        SendMetadata, SendRequest, SendResponse, SubscribeRequest, SubscribeResponse, Unregister,
+-        application_service_client::ApplicationServiceClient,
++        BoundedLifetime, Delivery, ReceiveMetadata, ReceiveRequest, ReceiveResponse, Register,
++        Registration, SendMetadata, SendRequest, SendResponse, SubscribeRequest, SubscribeResponse,
++        Unregister, application_service_client::ApplicationServiceClient,
+         application_service_server::ApplicationServiceServer, receive_request, receive_response,
+         register, send_request, subscribe_request, subscribe_response,
+     },
+@@ -47,7 +47,7 @@ use hardy_proto::{
+     server::{ApplicationServiceImpl, Limits, MAX_SERVER_MESSAGE_SIZE},
+ };
+ // `Duration` is std's; the protobuf well-known type is aliased (C20).
+-use prost_types::Duration as ProstDuration;
++use prost_types::{Duration as ProstDuration, Timestamp};
+ use time::OffsetDateTime;
+ use tokio::{
+     spawn,
+@@ -1050,6 +1050,19 @@ async fn client_sdk_roundtrip() {
+     assert_eq!(source, eid);
+     assert_eq!(payload, adu);
+ 
++    let error = timeout(sink.send(
++        eid,
++        adu,
++        Duration::from_secs(3600),
++        Some(SendOptions {
++            expiry: Some(OffsetDateTime::UNIX_EPOCH),
++            ..Default::default()
++        }),
++    ))
++    .await
++    .unwrap_err();
++    assert!(matches!(error, Error::Dropped(None)));
++
+     sink.unregister().await;
+     harness.bpa.shutdown().await;
+ }
+@@ -1978,6 +1991,7 @@ fn metadata(token: Bytes, destination: &str) -> SendMetadata {
+             seconds: 3600,
+             nanos: 0,
+         }),
++        bounded_lifetime: None,
+         options: None,
+         adu_size: None,
+     }
+@@ -2262,3 +2276,108 @@ async fn a_stray_message_on_the_session_stream_is_ignored() {
+ 
+     harness.bpa.shutdown().await;
+ }
++
++fn bounded_metadata(session: &Session, seconds: i64, expiry: i64) -> SendMetadata {
++    SendMetadata {
++        lifetime: None,
++        bounded_lifetime: Some(BoundedLifetime {
++            lifetime: Some(ProstDuration { seconds, nanos: 0 }),
++            expiry: Some(Timestamp {
++                seconds: expiry,
++                nanos: 0,
++            }),
++        }),
++        ..metadata(session.token.clone(), &session.endpoint_id)
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn bounded_lifetime_preserves_the_earlier_expiry() {
++    let mut harness = harness().await;
++    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
++    for (seconds, size, declared) in [(3600, 20_000_000, true), (60, 4096, false)] {
++        let expiry = OffsetDateTime::now_utc().unix_timestamp() + 600;
++        let mut header = bounded_metadata(&session, seconds, expiry);
++        header.adu_size = declared.then_some(size as u64);
++        let adu: Vec<u8> = (0..=250).cycle().take(size).collect();
++        let mut messages = vec![SendRequest {
++            request: Some(send_request::Request::Metadata(header)),
++        }];
++        messages.extend(chunk_requests(&adu));
++        assert_eq!(messages.len(), size.div_ceil(DEFAULT_CHUNK_SIZE) + 2);
++        let response = timeout(harness.client.send(iter(messages)))
++            .await
++            .unwrap()
++            .into_inner();
++        let delivery = next_delivery(&mut session, size as u64).await;
++        assert_eq!(delivery.bundle_id, response.bundle_id);
++        let created = Id::from_key(&response.bundle_id)
++            .unwrap()
++            .timestamp
++            .as_datetime()
++            .unwrap();
++        let end = delivery.expire_time.unwrap();
++        let actual = OffsetDateTime::from_unix_timestamp(end.seconds)
++            .unwrap()
++            .replace_nanosecond(end.nanos.try_into().unwrap())
++            .unwrap();
++        let cap = OffsetDateTime::from_unix_timestamp(expiry).unwrap();
++        if declared {
++            assert!(actual <= cap && (cap - actual).whole_nanoseconds() < 1_000_000);
++        } else {
++            assert_eq!(actual, created + Duration::from_secs(60));
++        }
++        let payload = timeout(collect(
++            &mut harness.client,
++            session.token.clone(),
++            &delivery.bundle_id,
++            false,
++        ))
++        .await
++        .unwrap();
++        assert!(payload == adu);
++    }
++    harness.bpa.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn bounded_lifetime_rejects_ambiguous_incomplete_and_invalid_values() {
++    let mut harness = harness().await;
++    let session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
++    let expiry = OffsetDateTime::now_utc().unix_timestamp() + 600;
++    let mut both = bounded_metadata(&session, 60, expiry);
++    both.lifetime = Some(ProstDuration {
++        seconds: 1,
++        nanos: 0,
++    });
++    let mut missing = bounded_metadata(&session, 60, expiry);
++    missing.bounded_lifetime.as_mut().unwrap().expiry = None;
++    let mut missing_duration = bounded_metadata(&session, 60, expiry);
++    missing_duration.bounded_lifetime.as_mut().unwrap().lifetime = None;
++    let mut invalid = bounded_metadata(&session, 60, expiry);
++    invalid
++        .bounded_lifetime
++        .as_mut()
++        .unwrap()
++        .expiry
++        .as_mut()
++        .unwrap()
++        .nanos = -1;
++    for header in [
++        both,
++        missing,
++        missing_duration,
++        invalid,
++        bounded_metadata(&session, -1, expiry),
++        bounded_metadata(&session, 315_576_000_001, expiry),
++        bounded_metadata(&session, 60, 253_402_300_800),
++    ] {
++        let status = timeout(harness.client.send(iter([SendRequest {
++            request: Some(send_request::Request::Metadata(header)),
++        }])))
++        .await
++        .unwrap_err();
++        assert_eq!(status.code(), Code::InvalidArgument);
++    }
++    harness.bpa.shutdown().await;
++}
