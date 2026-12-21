@@ -12,13 +12,6 @@ mod cla;
 mod routing;
 mod service;
 
-fn to_timestamp(t: time::OffsetDateTime) -> prost_types::Timestamp {
-    prost_types::Timestamp {
-        seconds: (t.unix_timestamp_nanos() / 1_000_000_000) as i64,
-        nanos: (t.unix_timestamp_nanos() % 1_000_000_000) as i32,
-    }
-}
-
 /// Configuration for the gRPC server.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

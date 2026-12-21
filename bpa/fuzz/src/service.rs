@@ -17,6 +17,7 @@ pub struct SendOptions {
 impl From<SendOptions> for hardy_bpa::services::SendOptions {
     fn from(val: SendOptions) -> Self {
         hardy_bpa::services::SendOptions {
+            expiry: None,
             do_not_fragment: val.do_not_fragment,
             request_ack: val.request_ack,
             report_status_time: val.report_status_time,

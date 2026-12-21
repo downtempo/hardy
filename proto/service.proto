@@ -284,6 +284,10 @@ message AppSendRequest {
     // No options (default behavior).
     SEND_OPTIONS_UNUSED = 0;
 
+    // Application API only. A server that ignores the expiry field must
+    // reject this unknown option. Never copied to BP processing flags.
+    SEND_OPTIONS_REQUIRE_EXPIRY = 0x40000000;
+
     // Do not fragment this bundle if it exceeds the path MTU.
     // Maps to BP "do not fragment" flag.
     SEND_OPTIONS_DO_NOT_FRAGMENT = 4;
@@ -322,6 +326,11 @@ message AppSendRequest {
   // Optional flags controlling bundle behavior (see SendOptions enum).
   // Combine multiple options using bitwise OR.
   optional uint32 options = 4;
+
+  // Absolute UTC upper bound on creation time plus lifetime. Set exactly
+  // when SEND_OPTIONS_REQUIRE_EXPIRY is set. Requires a clock and at least
+  // one whole millisecond of lifetime remaining at bundle creation.
+  google.protobuf.Timestamp expiry = 5;
 }
 
 // AppReceiveRequest delivers a received bundle to the application.

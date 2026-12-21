@@ -32,6 +32,7 @@ The `hardy-proto` crate has no formal LLRs — it is internal gRPC infrastructur
 | `app_cli_03_send_payload` | APP-CLI-03 | Send payload via sink, verify round-trip (mock returns error) |
 | `app_cli_04_receive_payload` | APP-CLI-04 | Receive payload (BPA→App) via server-side push |
 | `app_cli_05_status_notify` | APP-CLI-05 | Status notification (BPA→App) via server-side push |
+| `app_cli_06_send_expiry_round_trips` | APP-CLI-06 | Preserve the exact expiry and flags across the Application gRPC send |
 
 ### Suite 2: CLA Client (`tests/cla_tests.rs`)
 

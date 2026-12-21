@@ -4,8 +4,11 @@
 //! Other methods return success with no side effects.
 #![allow(dead_code)]
 
-use hardy_async::async_trait;
-use hardy_bpa::{cla, routing, services};
+use hardy_async::{async_trait, sync::spin::Mutex};
+use hardy_bpa::{
+    cla, routing,
+    services::{self, SendOptions},
+};
 use hardy_bpv7::eid::NodeId;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -146,12 +149,14 @@ impl services::ServiceSink for MockServiceSink {
 
 pub struct MockApplicationSink {
     unregistered: AtomicBool,
+    pub send_options: Mutex<Option<SendOptions>>,
 }
 
 impl MockApplicationSink {
     pub fn new() -> Self {
         Self {
             unregistered: AtomicBool::new(false),
+            send_options: Mutex::new(None),
         }
     }
 }
@@ -167,8 +172,9 @@ impl services::ApplicationSink for MockApplicationSink {
         _destination: hardy_bpv7::eid::Eid,
         _data: hardy_bpa::Bytes,
         _lifetime: core::time::Duration,
-        _options: Option<services::SendOptions>,
+        options: Option<SendOptions>,
     ) -> services::Result<hardy_bpv7::bundle::Id> {
+        *self.send_options.lock() = options;
         Err(services::Error::Internal(
             "mock sink: send not implemented".into(),
         ))

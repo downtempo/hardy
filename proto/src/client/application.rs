@@ -113,8 +113,12 @@ impl hardy_bpa::services::ApplicationSink for Sink {
                 destination: destination.to_string(),
                 payload: data,
                 lifetime: lifetime.as_millis() as u64,
+                expiry: options.as_ref().and_then(|o| o.expiry).map(to_timestamp),
                 options: options.map(|o| {
                     let mut options = 0;
+                    if o.expiry.is_some() {
+                        options |= app_send_request::SendOptions::RequireExpiry as u32;
+                    }
                     if o.do_not_fragment {
                         options |= app_send_request::SendOptions::DoNotFragment as u32;
                     }

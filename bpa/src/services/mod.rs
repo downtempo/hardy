@@ -8,6 +8,7 @@ use core::{
 use hardy_async::async_trait;
 use hardy_bpv7::{bundle::Id, eid::Eid, status_report::ReasonCode};
 use thiserror::Error;
+use time::OffsetDateTime;
 
 use crate::Bytes;
 
@@ -241,9 +242,11 @@ pub trait Application: Send + Sync {
 
 /// Options controlling bundle construction when sending via [`ApplicationSink::send`].
 ///
-/// All fields default to `false`.
+/// Flags default to false and the lifetime has no absolute cap by default.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SendOptions {
+    /// Latest permitted expiry, requiring a clock and at least one whole millisecond at creation.
+    pub expiry: Option<OffsetDateTime>,
     /// Set the "do not fragment" bundle processing flag (RFC 9171 Section 4.2.3).
     pub do_not_fragment: bool,
     /// Request an application-level acknowledgement from the destination.

@@ -1,18 +1,28 @@
-//! Application client proxy tests (APP-CLI-01 through APP-CLI-05).
-//!
-//! Verify the Application client correctly maps Rust trait calls
-//! to service.proto messages (Application RPC) via the gRPC proxy.
+// Application client proxy tests (APP-CLI-01 through APP-CLI-06).
+//
+// Verify the Application client maps Rust trait calls to Application RPC
+// messages via the gRPC proxy.
 
 mod common;
 
-use common::MockBpa;
-use hardy_bpa::async_trait;
-use hardy_bpa::bpa::BpaRegistration;
-use hardy_bpa::services::{Application, ApplicationSink, StatusNotify};
-use hardy_bpv7::eid::Eid;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use hardy_bpa::{
+    Bytes, async_trait,
+    bpa::BpaRegistration,
+    services::{Application, ApplicationSink, SendOptions, StatusNotify},
+};
+use hardy_bpv7::eid::{Eid, Service};
 use hardy_proto::client::RemoteBpa;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use time::OffsetDateTime;
+
+use common::MockBpa;
 
 // A mock Application that records lifecycle callbacks and incoming payloads.
 struct MockApplication {
@@ -149,6 +159,39 @@ async fn app_cli_03_send_payload() {
     assert!(result.is_err(), "mock sink send returns error");
 
     // Clean up
+    sink.unregister().await;
+    server_tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn app_cli_06_send_expiry_round_trips() {
+    let bpa = Arc::new(MockBpa::new());
+    let (grpc_addr, server_tasks) = common::start_server(&bpa, &["application"]).await;
+
+    let app = Arc::new(MockApplication::new());
+    let remote_bpa = RemoteBpa::new(grpc_addr);
+    remote_bpa
+        .register_application(Service::Ipn(42), app.clone())
+        .await
+        .unwrap();
+    let sink = app.take_sink().unwrap();
+    let options = SendOptions {
+        expiry: Some(OffsetDateTime::from_unix_timestamp_nanos(1_798_000_000_123_456_789).unwrap()),
+        do_not_fragment: true,
+        ..Default::default()
+    };
+
+    let _ = sink
+        .send(
+            "ipn:2.1".parse().unwrap(),
+            Bytes::from_static(b"jezero-204"),
+            Duration::from_secs(3600),
+            Some(options.clone()),
+        )
+        .await;
+    let server_sink = bpa.last_application_sink.lock().clone().unwrap();
+    assert_eq!(*server_sink.send_options.lock(), Some(options));
+
     sink.unregister().await;
     server_tasks.shutdown().await;
 }

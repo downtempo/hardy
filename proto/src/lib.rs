@@ -20,10 +20,13 @@ unregistration, ensuring automatic cleanup on disconnect or crash.
   with configurable service endpoints.
 */
 
+use std::sync::{Arc, Weak};
+
 use hardy_async::sync::spin::Mutex;
 use hardy_bpa::async_trait;
 use hardy_bpv7::eid;
-use std::sync::{Arc, Weak};
+use prost_types::Timestamp;
+use time::OffsetDateTime;
 use tracing::{debug, error, info, warn};
 
 pub(crate) mod proto;
@@ -49,3 +52,10 @@ pub const MAX_PAYLOAD_SIZE: usize = MAX_MESSAGE_SIZE - 64 * 1024;
 pub mod client;
 /// Server-side gRPC endpoints that expose a local BPA to remote components.
 pub mod server;
+
+fn to_timestamp(timestamp: OffsetDateTime) -> Timestamp {
+    Timestamp {
+        seconds: timestamp.unix_timestamp(),
+        nanos: timestamp.nanosecond() as i32,
+    }
+}

@@ -1,7 +1,26 @@
+use prost_types::Timestamp;
+use time::OffsetDateTime;
+
 use super::*;
-use proto::service::*;
+use proto::service::{
+    // Distinguish the gRPC option bits from the BPA struct.
+    app_send_request::SendOptions as WireSendOptions,
+    *,
+};
 
 type AppSink = Arc<dyn hardy_bpa::services::ApplicationSink>;
+
+fn expiry_from_timestamp(timestamp: Timestamp) -> Result<OffsetDateTime, tonic::Status> {
+    let invalid = || tonic::Status::invalid_argument("Invalid expiry timestamp");
+    let nanos = u32::try_from(timestamp.nanos).map_err(|_| invalid())?;
+    // google.protobuf.Timestamp spans years 0001 through 9999.
+    if !(-62_135_596_800..=253_402_300_799).contains(&timestamp.seconds) {
+        return Err(invalid());
+    }
+    OffsetDateTime::from_unix_timestamp(timestamp.seconds)
+        .and_then(|date_time| date_time.replace_nanosecond(nanos))
+        .map_err(|_| invalid())
+}
 
 struct Application {
     sink: Mutex<Option<AppSink>>,
@@ -30,23 +49,31 @@ impl Application {
     }
 
     async fn send(&self, request: AppSendRequest) -> Result<bpa_to_app::Msg, tonic::Status> {
+        let require_expiry = WireSendOptions::RequireExpiry as u32;
+        let requires_expiry = request.options.unwrap_or_default() & require_expiry != 0;
+        if requires_expiry != request.expiry.is_some() {
+            return Err(tonic::Status::invalid_argument("Invalid expiry option"));
+        }
         let mut options = None;
-        if let Some(mut f) = request.options {
-            let mut test_bit = |f2| {
-                let b = (f & (f2 as u32)) != 0;
-                f &= !(f2 as u32);
-                b
+        if let Some(mut bits) = request.options {
+            bits &= !require_expiry;
+            let mut take_bit = |option: WireSendOptions| {
+                let bit = option as u32;
+                let present = bits & bit != 0;
+                bits &= !bit;
+                present
             };
             options = Some(hardy_bpa::services::SendOptions {
-                do_not_fragment: test_bit(app_send_request::SendOptions::DoNotFragment),
-                request_ack: test_bit(app_send_request::SendOptions::RequestAck),
-                report_status_time: test_bit(app_send_request::SendOptions::ReportStatusTime),
-                notify_reception: test_bit(app_send_request::SendOptions::NotifyReception),
-                notify_forwarding: test_bit(app_send_request::SendOptions::NotifyForwarding),
-                notify_delivery: test_bit(app_send_request::SendOptions::NotifyDelivery),
-                notify_deletion: test_bit(app_send_request::SendOptions::NotifyDeletion),
+                expiry: request.expiry.map(expiry_from_timestamp).transpose()?,
+                do_not_fragment: take_bit(WireSendOptions::DoNotFragment),
+                request_ack: take_bit(WireSendOptions::RequestAck),
+                report_status_time: take_bit(WireSendOptions::ReportStatusTime),
+                notify_reception: take_bit(WireSendOptions::NotifyReception),
+                notify_forwarding: take_bit(WireSendOptions::NotifyForwarding),
+                notify_delivery: take_bit(WireSendOptions::NotifyDelivery),
+                notify_deletion: take_bit(WireSendOptions::NotifyDeletion),
             });
-            if f != 0 {
+            if bits != 0 {
                 return Err(tonic::Status::invalid_argument("Invalid SendOptions"));
             }
         }

@@ -7,6 +7,18 @@ use core::{
     num::{NonZeroU8, NonZeroU32, NonZeroU64},
     time::Duration,
 };
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    env,
+    slice::from_ref,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread::available_parallelism,
+};
+
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
@@ -17,7 +29,7 @@ use hardy_bpa::{
     },
     node_ids::NodeIds,
     routing::{RouteAction, RoutingAgent, RoutingSink, StaticRoutingAgent},
-    services,
+    services::{self, SendOptions},
     storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment, buffer_stream},
 };
@@ -49,17 +61,7 @@ use hardy_cbor::{
 };
 #[cfg(feature = "rfc9173")]
 use rand::{TryRng, rngs::SysRng};
-use std::{
-    borrow::Cow,
-    collections::VecDeque,
-    env,
-    slice::from_ref,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    thread::available_parallelism,
-};
+use time::OffsetDateTime;
 
 struct PipelineCla {
     sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
@@ -6022,6 +6024,12 @@ async fn app_send_streamed_matches_whole_buffer_send() {
     let dest: Eid = "ipn:0.2.1".parse().unwrap();
     let payload = vec![0xB7_u8; 9000];
 
+    let expiry = OffsetDateTime::now_utc() + Duration::from_secs(300);
+    let options = SendOptions {
+        expiry: Some(expiry),
+        ..Default::default()
+    };
+
     // Streamed: several Next segments and a Final.
     let (tx, mut rx) = hardy_async::channel::bounded(8);
     for chunk in payload.chunks(2000) {
@@ -6040,7 +6048,7 @@ async fn app_send_streamed_matches_whole_buffer_send() {
             payload.len() as u64,
             &mut rx,
             Duration::from_secs(3600),
-            None,
+            Some(options.clone()),
         )
         .await
         .expect("streamed send failed");
@@ -6054,7 +6062,7 @@ async fn app_send_streamed_matches_whole_buffer_send() {
             dest.clone(),
             Bytes::from(payload.clone()),
             Duration::from_secs(3600),
-            None,
+            Some(options),
         )
         .await
         .expect("whole-buffer send failed");
@@ -6076,6 +6084,32 @@ async fn app_send_streamed_matches_whole_buffer_send() {
 
     assert_eq!(streamed.bundle.primary.id, streamed_id);
     assert_eq!(buffered.bundle.primary.id, buffered_id);
+    for forwarded in [streamed, buffered] {
+        let primary = &forwarded.bundle.primary;
+        let created = primary.id.timestamp.as_datetime().unwrap();
+        assert_eq!(
+            primary.lifetime,
+            Duration::from_millis((expiry - created).whole_milliseconds().try_into().unwrap())
+        );
+    }
+    let elapsed = app
+        .sink
+        .get()
+        .unwrap()
+        .send(
+            dest.clone(),
+            Bytes::from_static(b"jezero-204"),
+            Duration::from_secs(3600),
+            Some(SendOptions {
+                expiry: Some(OffsetDateTime::UNIX_EPOCH),
+                ..Default::default()
+            }),
+        )
+        .await;
+    assert!(matches!(
+        elapsed,
+        Err(services::Error::Dropped(Some(ReasonCode::LifetimeExpired)))
+    ));
     assert_eq!(streamed.bundle.primary.destination, dest);
     assert_eq!(streamed.bundle.primary.flags, buffered.bundle.primary.flags);
     assert_eq!(

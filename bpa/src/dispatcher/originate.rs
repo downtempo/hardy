@@ -27,6 +27,7 @@ use hardy_bpv7::{
     eid::Eid,
     status_report::ReasonCode,
 };
+use time::OffsetDateTime;
 use tracing::debug;
 
 #[cfg(feature = "instrument")]
@@ -57,6 +58,17 @@ use crate::{
 fn count_originated_dropped(reason: &ReasonCode) {
     metrics::counter!("bpa.bundle.originated.dropped", "reason" => reason_label(reason))
         .increment(1);
+}
+
+fn capped_lifetime(
+    timestamp: &CreationTimestamp,
+    lifetime: Duration,
+    expiry: OffsetDateTime,
+) -> Option<Duration> {
+    // Match Bundle::expiry, including Hardy's sub-millisecond sequence offset.
+    let remaining = (expiry - timestamp.as_datetime()?).whole_milliseconds();
+    let millis = lifetime.as_millis().min(u128::try_from(remaining).ok()?);
+    (millis > 0).then_some(Duration::from_millis(u64::try_from(millis).ok()?))
 }
 
 impl Dispatcher {
@@ -126,9 +138,17 @@ impl Dispatcher {
             });
         }
 
+        let timestamp = CreationTimestamp::now();
+        let lifetime = match flags.as_ref().and_then(|o| o.expiry) {
+            Some(expiry) => capped_lifetime(&timestamp, lifetime, expiry).ok_or_else(|| {
+                count_originated_dropped(&ReasonCode::LifetimeExpired);
+                Error::Dropped(Some(ReasonCode::LifetimeExpired))
+            })?,
+            None => lifetime,
+        };
         let built = self
             .originate_builder(source, destination, lifetime, &flags)
-            .build_stream(total_len, CreationTimestamp::now())
+            .build_stream(total_len, timestamp)
             .map_err(|e| Error::Internal(e.into()))?;
         self.admit_built(built, stream, total_len).await
     }
@@ -703,9 +723,28 @@ impl Receiver<Segment> for BuiltReceiver<'_> {
 mod tests {
     // Aliased: `Receiver` is the BPA's stream trait, from the module above.
     use hardy_async::channel::{Receiver as ChannelReceiver, bounded};
+    use hardy_bpv7::dtn_time::DtnTime;
 
     use super::*;
     use crate::BytesMut;
+
+    #[test]
+    fn capped_lifetime_uses_the_clocked_bundle_timestamp() {
+        let expiry = OffsetDateTime::from_unix_timestamp_nanos(946_684_800_005_000_000).unwrap();
+        let cap = |millis, seq, ttl| {
+            let timestamp = CreationTimestamp::from_parts(Some(DtnTime::new(millis)), seq);
+            capped_lifetime(&timestamp, Duration::from_millis(ttl), expiry)
+        };
+        assert_eq!(cap(1, 0, 10), Some(Duration::from_millis(4)));
+        assert_eq!(cap(1, 1, 10), Some(Duration::from_millis(3)));
+        assert_eq!(cap(1, u64::MAX, 2), Some(Duration::from_millis(2)));
+        assert_eq!(cap(4, 0, 10), Some(Duration::from_millis(1)));
+        assert_eq!(cap(4, 1, 10), None);
+        assert_eq!(cap(5, 0, 10), None);
+        assert_eq!(cap(6, 0, 10), None);
+        assert_eq!(cap(1, 0, 0), None);
+        assert_eq!(cap(0, 1, 10), None);
+    }
 
     const PAYLOAD: usize = 5000;
     const CHUNK: usize = 700;

@@ -107,6 +107,8 @@ The unit testing strategy focuses on isolating complex logic from the async runt
 
 ### Suite G: Streamed Doors
 
+`app_send_streamed_matches_whole_buffer_send` sends the same payload through both Application send paths with an absolute expiry. It parses both forwarded primary blocks and checks the exact lifetime against each bundle's creation timestamp.
+
 *Objective: the streamed service and CLA doors behave as their whole-buffer forms, and a stream that ends early is cancelled or refused (`bpa/tests/pipeline.rs`).*
 
 | Test ID | Scenario | Procedure | Expected Result |

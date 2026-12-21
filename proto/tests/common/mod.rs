@@ -7,7 +7,7 @@
 pub mod sinks;
 
 use core::num::NonZeroU64;
-use hardy_async::async_trait;
+use hardy_async::{async_trait, sync::spin::Mutex};
 use hardy_bpa::bpa::BpaRegistration;
 use hardy_bpa::{cla, routing, services};
 use hardy_bpv7::eid::NodeId;
@@ -32,6 +32,7 @@ pub struct MockBpa {
     pub last_cla_sink: hardy_async::sync::spin::Mutex<Option<Arc<MockClaSink>>>,
     pub last_service: hardy_async::sync::spin::Mutex<Option<Arc<dyn services::Service>>>,
     pub last_application: hardy_async::sync::spin::Mutex<Option<Arc<dyn services::Application>>>,
+    pub last_application_sink: Mutex<Option<Arc<MockApplicationSink>>>,
 }
 
 impl MockBpa {
@@ -46,6 +47,7 @@ impl MockBpa {
             last_cla_sink: hardy_async::sync::spin::Mutex::new(None),
             last_service: hardy_async::sync::spin::Mutex::new(None),
             last_application: hardy_async::sync::spin::Mutex::new(None),
+            last_application_sink: Mutex::new(None),
         }
     }
 
@@ -112,6 +114,7 @@ impl BpaRegistration for MockBpa {
     ) -> services::Result<hardy_bpv7::eid::Eid> {
         let endpoint: hardy_bpv7::eid::Eid = "ipn:1.42".parse().unwrap();
         let sink = Arc::new(MockApplicationSink::new());
+        *self.last_application_sink.lock() = Some(sink.clone());
         *self.last_application.lock() = Some(application.clone());
         application
             .on_register(&endpoint, Box::new(ApplicationSinkWrapper(sink)))
