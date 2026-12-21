@@ -1,0 +1,213 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -26,6 +26,7 @@
+     "otel",
+     "s3-storage",
+     "proto",
++    "proto-v1",
+     "sqlite-storage",
+     "tcpclv4",
+     "tcpclv4/fuzz",
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2220,6 +2220,32 @@
+ ]
+ 
+ [[package]]
++name = "hardy-proto-v1"
++version = "0.3.0"
++dependencies = [
++ "dashmap",
++ "foldhash 0.2.0",
++ "hardy-async",
++ "hardy-bpa",
++ "hardy-bpv7",
++ "hardy-eid-patterns",
++ "http-body",
++ "http-body-util",
++ "prost",
++ "prost-types",
++ "rand 0.10.5",
++ "subtle",
++ "thiserror",
++ "time",
++ "tokio",
++ "tokio-stream",
++ "tonic",
++ "tonic-prost",
++ "tonic-prost-build",
++ "tracing",
++]
++
++[[package]]
+ name = "hardy-s3-storage"
+ version = "0.2.0"
+ dependencies = [
+--- a/proto-v1/Cargo.toml
++++ b/proto-v1/Cargo.toml
+@@ -1,5 +1,5 @@
+ [package]
+-name = "hardy-proto"
++name = "hardy-proto-v1"
+ version = "0.3.0"
+ edition.workspace = true
+ rust-version.workspace = true
+@@ -15,6 +15,7 @@
+ all-features = true
+ 
+ [lib]
++name = "hardy_proto"
+ path = "src/lib.rs"
+ crate-type = ["rlib"]
+ 
+--- a/proto-v1/src/client/services/cla.rs
++++ b/proto-v1/src/client/services/cla.rs
+@@ -16,6 +16,7 @@
+         Acceptance, Cla, ClaAddress as BpaClaAddress, ClaInit, Error, ForwardBundleResult, Result,
+         Sink, TransferOutcome,
+     },
++    lanes::Lanes,
+     stream::{Receiver, Segment},
+ };
+ use hardy_bpv7::{bundle::Id as BundleId, eid::NodeId};
+@@ -340,7 +341,11 @@
+             .max_encoding_message_size(MAX_MESSAGE_SIZE)
+             .max_decoding_message_size(MAX_MESSAGE_SIZE);
+ 
+-        let lane_count = init.lane_count.map(NonZeroU32::get);
++        let lane_count = match init.lanes {
++            Lanes::Serial => Some(NonZeroU32::MIN.get()),
++            Lanes::Limited(count) => Some(count.get()),
++            Lanes::Unlimited => None,
++        };
+         if let Some(lane_count) = lane_count
+             && lane_count > MAX_LANE_COUNT
+         {
+--- a/proto-v1/src/client/services/endpoint/mod.rs
++++ b/proto-v1/src/client/services/endpoint/mod.rs
+@@ -54,8 +54,12 @@
+         (Code::AlreadyExists, Some(Service::Ipn(n))) => Error::ServiceIdInUse(n.to_string()),
+         (Code::AlreadyExists, Some(Service::Dtn(name))) => Error::ServiceIdInUse(name.to_string()),
+         (Code::AlreadyExists, None) => Error::Internal(status.into()),
+-        (Code::FailedPrecondition, Some(Service::Dtn(_))) => Error::NoDtnNodeId,
+-        (Code::FailedPrecondition, Some(Service::Ipn(_)) | None) => Error::NoIpnNodeId,
++        (Code::FailedPrecondition, Some(Service::Dtn(_))) => {
++            hardy_bpa::node_ids::Error::NoDtnNodeId.into()
++        }
++        (Code::FailedPrecondition, Some(Service::Ipn(_)) | None) => {
++            hardy_bpa::node_ids::Error::NoIpnNodeId.into()
++        }
+         _ => session_error(status),
+     }
+ }
+--- a/proto-v1/src/server/services/cla.rs
++++ b/proto-v1/src/server/services/cla.rs
+@@ -599,7 +599,10 @@
+         };
+         let init = ClaInit {
+             address_type,
+-            lane_count,
++            lanes: lane_count.map_or(
++                hardy_bpa::lanes::Lanes::Unlimited,
++                hardy_bpa::lanes::Lanes::Limited,
++            ),
+             max_bundle_size,
+         };
+ 
+--- a/proto-v1/src/server/services/endpoint/application.rs
++++ b/proto-v1/src/server/services/endpoint/application.rs
+@@ -12,6 +12,7 @@
+ use hardy_bpa::{
+     Bytes, async_trait,
+     bpa::BpaRegistration,
++    lanes::Lanes,
+     services::{self, Application, ApplicationSink, Error, SendOptions, StatusNotify},
+     stream::{self, ConcatError, Segment, concat_stream},
+ };
+@@ -263,8 +264,22 @@
+         application: Arc<GrpcApplication>,
+     ) -> services::Result<Eid> {
+         match service_id {
+-            Some(service_id) => self.bpa.register_application(service_id, application).await,
+-            None => self.bpa.register_dynamic_application(application).await,
++            Some(service_id) => {
++                // Process-local benchmark fixture selection. The v1 wire is unchanged.
++                let lanes = if matches!(&service_id, Service::Ipn(47)) {
++                    Lanes::Limited(core::num::NonZeroU32::new(2).unwrap())
++                } else {
++                    Lanes::Serial
++                };
++                self.bpa
++                    .register_application(service_id, application, lanes)
++                    .await
++            }
++            None => {
++                self.bpa
++                    .register_dynamic_application(application, Lanes::Serial)
++                    .await
++            }
+         }
+     }
+ 
+--- a/proto-v1/src/server/services/endpoint/service.rs
++++ b/proto-v1/src/server/services/endpoint/service.rs
+@@ -253,8 +253,16 @@
+         service: Arc<GrpcService>,
+     ) -> services::Result<Eid> {
+         match service_id {
+-            Some(service_id) => self.bpa.register_service(service_id, service).await,
+-            None => self.bpa.register_dynamic_service(service).await,
++            Some(service_id) => {
++                self.bpa
++                    .register_service(service_id, service, hardy_bpa::lanes::Lanes::Serial)
++                    .await
++            }
++            None => {
++                self.bpa
++                    .register_dynamic_service(service, hardy_bpa::lanes::Lanes::Serial)
++                    .await
++            }
+         }
+     }
+ 
+--- a/proto-v1/src/server/status.rs
++++ b/proto-v1/src/server/status.rs
+@@ -39,16 +39,9 @@
+             debug!(service_id = %id, "service id registered on another session");
+             Status::already_exists("service id already registered")
+         }
+-        services::Error::DtnInvalidServiceName(_) => {
+-            Status::invalid_argument("Register.dtn is not a valid dtn service name")
+-        }
+         services::Error::AdministrativeEndpoint(_) => Status::invalid_argument(
+             "Register.service_id names the administrative endpoint, which cannot be registered",
+         ),
+-        services::Error::NoIpnNodeId | services::Error::NoDtnNodeId => {
+-            debug!(%error, "no node id for the registration");
+-            Status::failed_precondition("the node has no node id of the requested scheme")
+-        }
+         services::Error::NodeId(ref inner) => {
+             debug!(error = %inner, "no node id for the registration");
+             Status::failed_precondition("the node's node id cannot carry this service")
+@@ -63,7 +56,8 @@
+         services::Error::PayloadUnaddressable { total_len } => Status::resource_exhausted(format!(
+             "the ADU of {total_len} bytes cannot be addressed on this node"
+         )),
+-        services::Error::InvalidDestination(_) => {
++        services::Error::InvalidDestination(_) => Status::invalid_argument("invalid destination"),
++        services::Error::InvalidSource(_) => {
+             Status::invalid_argument("the bundle's source is not the registered endpoint")
+         }
+         services::Error::FragmentedBundle => {
+@@ -83,7 +77,10 @@
+             },
+         ),
+         services::Error::DuplicateBundle => Status::already_exists("duplicate bundle"),
+-        services::Error::InvalidBundle(_) => {
++        services::Error::InvalidBundle(_)
++        | services::Error::PreviousNodeBlock
++        | services::Error::ProtectedPerHopBlock(_)
++        | services::Error::SecurityBlockForLocalDestination(_) => {
+             Status::invalid_argument("the bytes are not a valid bundle")
+         }
+         services::Error::Internal(ref inner) => internal(inner),

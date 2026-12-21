@@ -1,0 +1,47 @@
+stock: 72 completed observations
+phase | bulk ahead | configuration | announcement ms | verified status ms | status RPC close ms | bulk MB/s
+idle | 0 | shared_serial | 0.118 [0.108, 0.138] | 0.264 [0.212, 0.295] | 0.380 [0.293, 0.411]
+midway | 1 | separate_serial | 0.311 [0.164, 0.428] | 0.609 [0.445, 0.987] | 0.701 [0.556, 1.123] | 146.070 [131.964, 146.625]
+midway | 1 | shared_serial | 42.956 [42.182, 44.421] | 43.089 [42.361, 44.555] | 79.421 [78.540, 82.694] | 145.711 [140.562, 146.405]
+midway | 3 | separate_serial | 0.243 [0.139, 0.368] | 0.571 [0.467, 0.745] | 0.678 [0.569, 0.840] | 122.849 [119.105, 124.237]
+midway | 3 | shared_serial | 296.014 [293.705, 297.172] | 296.178 [293.865, 297.312] | 296.245 [293.938, 297.386] | 123.778 [120.934, 124.366]
+start | 1 | separate_serial | 0.324 [0.148, 0.349] | 0.588 [0.481, 0.682] | 0.694 [0.578, 0.804] | 145.555 [138.023, 146.836]
+start | 1 | shared_serial | 82.526 [81.103, 82.960] | 82.681 [81.253, 83.108] | 118.044 [116.100, 124.764] | 146.433 [141.828, 147.030]
+start | 3 | separate_serial | 0.327 [0.125, 1.747] | 0.668 [0.439, 2.086] | 0.800 [0.522, 2.203] | 123.815 [121.250, 124.151]
+start | 3 | shared_serial | 337.198 [335.645, 387.683] | 337.380 [335.801, 387.859] | 337.472 [335.867, 387.936] | 123.139 [112.282, 124.074]
+Paired separate_serial minus shared_serial
+  start, 1 ahead: complete status -82.052 [-82.443, -80.666] ms, archive goodput -0.322 [-6.039, 2.787] MB/s
+  start, 3 ahead: complete status -336.794 [-387.144, -333.715] ms, archive goodput 0.174 [-1.133, 11.869] MB/s
+  midway, 1 ahead: complete status -42.480 [-44.110, -41.623] ms, archive goodput 0.004 [-10.969, 1.067] MB/s
+  midway, 3 ahead: complete status -295.478 [-296.845, -293.331] ms, archive goodput -0.562 [-2.088, 0.306] MB/s
+
+lab: 136 completed observations
+phase | bulk ahead | configuration | announcement ms | verified status ms | status RPC close ms | bulk MB/s
+idle | 0 | shared_serial | 0.205 [0.139, 0.246] | 0.366 [0.277, 0.420] | 0.482 [0.369, 0.573]
+midway | 1 | separate_serial | 0.355 [0.135, 0.704] | 0.760 [0.402, 1.316] | 0.928 [0.484, 1.421] | 223.472 [220.640, 224.172]
+midway | 1 | separate_two_bulk_lanes | 0.398 [0.286, 0.521] | 0.920 [0.805, 1.167] | 1.076 [0.959, 1.324] | 222.984 [221.792, 224.522]
+midway | 1 | shared_serial | 44.228 [42.648, 44.975] | 44.410 [42.990, 45.148] | 44.490 [43.105, 45.242] | 223.566 [221.996, 224.677]
+midway | 1 | shared_two_lanes | 0.317 [0.183, 0.397] | 0.735 [0.530, 0.901] | 0.850 [0.655, 1.052] | 223.417 [222.725, 224.229]
+midway | 3 | separate_serial | 0.382 [0.240, 0.588] | 0.908 [0.690, 1.099] | 1.059 [0.863, 1.280] | 218.352 [217.552, 219.905]
+midway | 3 | separate_two_bulk_lanes | 0.280 [0.124, 0.460] | 0.698 [0.489, 1.009] | 0.842 [0.626, 1.171] | 218.797 [217.340, 220.855]
+midway | 3 | shared_serial | 221.582 [220.592, 222.215] | 221.812 [221.076, 222.502] | 221.921 [221.171, 222.645] | 218.875 [214.521, 219.973]
+midway | 3 | shared_two_lanes | 132.770 [131.615, 133.200] | 134.125 [132.538, 142.332] | 134.489 [132.767, 142.912] | 219.197 [217.401, 221.993]
+start | 1 | separate_serial | 0.269 [0.109, 0.520] | 0.626 [0.417, 1.114] | 0.747 [0.512, 1.328] | 222.904 [221.561, 223.725]
+start | 1 | separate_two_bulk_lanes | 0.248 [0.135, 0.795] | 0.601 [0.496, 1.254] | 0.825 [0.602, 1.392] | 224.188 [223.113, 225.088]
+start | 1 | shared_serial | 83.392 [81.987, 84.433] | 83.624 [82.188, 84.621] | 83.740 [82.263, 84.764] | 222.603 [220.848, 225.276]
+start | 1 | shared_two_lanes | 0.270 [0.141, 0.434] | 0.677 [0.435, 0.930] | 0.853 [0.560, 1.049] | 223.011 [222.600, 223.813]
+start | 3 | separate_serial | 0.255 [0.120, 0.397] | 0.633 [0.397, 0.825] | 0.748 [0.491, 0.985] | 218.902 [218.368, 220.246]
+start | 3 | separate_two_bulk_lanes | 0.201 [0.094, 0.432] | 0.594 [0.468, 0.813] | 0.712 [0.594, 0.942] | 218.969 [216.528, 220.196]
+start | 3 | shared_serial | 260.059 [259.149, 261.670] | 260.407 [259.460, 261.942] | 260.548 [259.585, 262.055] | 219.022 [217.294, 219.710]
+start | 3 | shared_two_lanes | 170.670 [170.085, 171.081] | 171.716 [171.283, 182.290] | 172.171 [171.830, 183.398] | 220.328 [218.277, 221.414]
+Paired separate_serial minus shared_serial
+  start, 1 ahead: complete status -82.998 [-83.507, -81.771] ms, archive goodput -0.186 [-1.982, 1.057] MB/s
+  start, 3 ahead: complete status -259.719 [-261.117, -258.939] ms, archive goodput -0.121 [-1.341, 1.523] MB/s
+  midway, 1 ahead: complete status -43.672 [-44.746, -42.077] ms, archive goodput -0.230 [-2.364, 1.472] MB/s
+  midway, 3 ahead: complete status -220.971 [-221.627, -220.168] ms, archive goodput -0.353 [-2.082, 3.031] MB/s
+Paired separate_serial minus shared_two_lanes
+  start, 1 ahead: complete status 0.102 [-0.415, 0.295] ms, archive goodput -0.315 [-1.679, 0.664] MB/s
+  start, 3 ahead: complete status -171.166 [-181.535, -170.620] ms, archive goodput -1.226 [-2.630, 1.278] MB/s
+  midway, 1 ahead: complete status 0.052 [-0.424, 0.595] ms, archive goodput -0.226 [-3.340, 1.447] MB/s
+  midway, 3 ahead: complete status -133.343 [-141.233, -131.594] ms, archive goodput -0.490 [-3.626, 1.233] MB/s
+
