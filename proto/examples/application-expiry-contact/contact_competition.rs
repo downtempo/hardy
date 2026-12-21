@@ -178,7 +178,22 @@ fn elapsed_ms(start: Instant, end: Instant) -> f64 {
     end.duration_since(start).as_secs_f64() * 1_000.0
 }
 
-async fn replay(label: &str, include_stale: bool, cap: bool, live_deadline_ms: u64) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpiryPolicy {
+    Relative,
+    Bounded,
+    FreshRelative,
+    FreshBounded,
+}
+
+struct QueuedReply {
+    id: Id,
+    expiry: OffsetDateTime,
+    requested_lifetime: Duration,
+    wire_lifetime: Duration,
+}
+
+async fn replay(label: &str, policy: Option<ExpiryPolicy>, live_deadline_ms: u64) {
     let rx_contact = Arc::new(Contact::default());
     let tx_contact = Arc::new(Contact {
         receiver: Some(rx_contact.clone()),
@@ -200,12 +215,25 @@ async fn replay(label: &str, include_stale: bool, cap: bool, live_deadline_ms: u
     let decision = Instant::now();
     let stale_deadline = OffsetDateTime::now_utc() + STALE_REQUEST_TTL;
     sleep_until(decision + CLIENT_QUEUE).await;
-    let stale_reply = if include_stale {
+    let stale_reply = if let Some(policy) = policy {
+        let cap = matches!(policy, ExpiryPolicy::Bounded | ExpiryPolicy::FreshBounded);
+        let payload = Bytes::from(vec![0x87; STALE_ADU_BYTES]);
+        let requested_lifetime = match policy {
+            ExpiryPolicy::Relative | ExpiryPolicy::Bounded => STALE_REQUEST_TTL,
+            ExpiryPolicy::FreshRelative | ExpiryPolicy::FreshBounded => {
+                let remaining = stale_deadline - OffsetDateTime::now_utc();
+                assert!(
+                    remaining.whole_milliseconds() > 0,
+                    "The stale reply must still be valid at submission"
+                );
+                Duration::from_millis(remaining.whole_milliseconds().try_into().unwrap())
+            }
+        };
         let id = tx
             .send(
                 destination.clone(),
-                Bytes::from(vec![0x87; STALE_ADU_BYTES]),
-                STALE_REQUEST_TTL,
+                payload,
+                requested_lifetime,
                 Some(SendOptions {
                     expiry: cap.then_some(stale_deadline),
                     ..Default::default()
@@ -229,17 +257,21 @@ async fn replay(label: &str, include_stale: bool, cap: bool, live_deadline_ms: u
         let primary = parse(wire).unwrap().bundle.primary;
         assert_eq!(primary.id, id);
         let expiry = primary.id.timestamp.as_datetime().unwrap() + primary.lifetime;
-        assert_eq!(
-            expiry <= stale_deadline,
-            cap,
-            "Unexpected queued reply expiry"
-        );
         if cap {
-            assert!((stale_deadline - expiry).whole_nanoseconds() < 1_000_000);
+            assert!(expiry <= stale_deadline);
+            assert!(primary.lifetime <= requested_lifetime);
+            if primary.lifetime < requested_lifetime {
+                assert!((stale_deadline - expiry).whole_nanoseconds() < 1_000_000);
+            }
         } else {
-            assert_eq!(primary.lifetime, STALE_REQUEST_TTL);
+            assert_eq!(primary.lifetime, requested_lifetime);
         }
-        Some((id, expiry))
+        Some(QueuedReply {
+            id,
+            expiry,
+            requested_lifetime,
+            wire_lifetime: primary.lifetime,
+        })
     } else {
         None
     };
@@ -250,6 +282,10 @@ async fn replay(label: &str, include_stale: bool, cap: bool, live_deadline_ms: u
     let live_deadline = opens + Duration::from_millis(live_deadline_ms);
     let opened_at = OffsetDateTime::now_utc();
     assert!(opened_at > stale_deadline);
+    let sends_stale = policy == Some(ExpiryPolicy::Relative);
+    if let Some(reply) = &stale_reply {
+        assert_eq!(reply.expiry > opened_at, sends_stale);
+    }
     assert!(tx_contact.closes.set(closes).is_ok());
     assert!(
         contact_sink
@@ -305,10 +341,14 @@ async fn replay(label: &str, include_stale: bool, cap: bool, live_deadline_ms: u
         .expect("Live reply never reached the receiving Application");
     assert_eq!(live_bytes, &live_payload);
     let on_time = *live_received <= live_deadline;
-    let stale_bytes = if include_stale && !cap {
+    let stale_bytes = if sends_stale {
         assert_eq!(transfers.len(), 2);
         let stale = &transfers[0];
-        let (stale_id, expiry) = stale_reply.as_ref().unwrap();
+        let QueuedReply {
+            id: stale_id,
+            expiry,
+            ..
+        } = stale_reply.as_ref().unwrap();
         assert_eq!(&stale.id, stale_id);
         assert_eq!((&offers[0].0, offers[0].1), (stale_id, stale.bytes));
         assert!(
@@ -336,14 +376,14 @@ async fn replay(label: &str, include_stale: bool, cap: bool, live_deadline_ms: u
         assert_eq!(offers.as_slice(), &[(live_id, transfers[0].bytes)]);
         0
     };
-    assert_eq!(on_time, !include_stale || cap || live_deadline_ms > 1_000);
+    assert_eq!(on_time, !sends_stale || live_deadline_ms > 1_000);
     assert!(*live_received < closes);
     println!(
-        "{label},{stale_bytes},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{live_deadline_ms},{:.3},{on_time}",
+        "{label},{stale_bytes},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{live_deadline_ms},{:.3},{on_time},{:.3},{:.3}",
         (opened_at - stale_deadline).as_seconds_f64() * 1_000.0,
         stale_reply
             .as_ref()
-            .map_or(f64::NAN, |(_, expiry)| (*expiry - stale_deadline)
+            .map_or(f64::NAN, |reply| (reply.expiry - stale_deadline)
                 .as_seconds_f64()
                 * 1_000.0),
         elapsed_ms(opens, live_released),
@@ -351,24 +391,38 @@ async fn replay(label: &str, include_stale: bool, cap: bool, live_deadline_ms: u
         elapsed_ms(opens, transfers[0].start),
         elapsed_ms(opens, transfers[0].finish),
         elapsed_ms(opens, *live_received),
+        stale_reply
+            .as_ref()
+            .map_or(f64::NAN, |reply| reply.requested_lifetime.as_secs_f64()
+                * 1_000.0),
+        stale_reply
+            .as_ref()
+            .map_or(f64::NAN, |reply| reply.wire_lifetime.as_secs_f64()
+                * 1_000.0),
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contact_competition() {
     println!(
-        "case,stale_bundle_bytes,open_after_stale_deadline_ms,stale_bp_expiry_minus_request_deadline_ms,live_submitted_ms,live_accepted_ms,first_transfer_start_ms,first_transfer_finish_ms,live_deadline_ms,live_application_delivery_ms,on_time"
+        "case,stale_bundle_bytes,open_after_stale_deadline_ms,stale_bp_expiry_minus_request_deadline_ms,live_submitted_ms,live_accepted_ms,first_transfer_start_ms,first_transfer_finish_ms,live_deadline_ms,live_application_delivery_ms,on_time,stale_requested_lifetime_ms,stale_wire_lifetime_ms"
     );
-    for (label, include_stale, cap, live_deadline_ms) in [
-        ("relative_only", true, false, 650),
-        ("bounded", true, true, 650),
-        ("live_only", false, false, 650),
-        ("relative_only_roomy_deadline", true, false, 1_650),
+    for (label, policy, live_deadline_ms) in [
+        ("relative_only", Some(ExpiryPolicy::Relative), 650),
+        ("bounded", Some(ExpiryPolicy::Bounded), 650),
+        ("fresh_relative", Some(ExpiryPolicy::FreshRelative), 650),
+        ("fresh_bounded", Some(ExpiryPolicy::FreshBounded), 650),
+        ("live_only", None, 650),
+        (
+            "relative_only_roomy_deadline",
+            Some(ExpiryPolicy::Relative),
+            1_650,
+        ),
     ] {
         // This bounds a stalled native callback or shutdown.
         timeout(
             Duration::from_secs(10),
-            replay(label, include_stale, cap, live_deadline_ms),
+            replay(label, policy, live_deadline_ms),
         )
         .await
         .unwrap_or_else(|_| panic!("Contact replay stalled in {label}"));
